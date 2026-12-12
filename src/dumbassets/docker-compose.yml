@@ -1,0 +1,201 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Official DumbAssets image
+    # (dumbwareio/dumbassets on Docker
+    # Hub), version-pinned to 1.0.11
+    # for amd64 and arm64 (verified
+    # from the Docker Hub API), not
+    # latest. The image is bundled
+    # unmodified. DumbAssets is
+    # GPL-3.0 licensed (upstream
+    # LICENSE bundled verbatim as
+    # upstream-LICENSE.txt; bundled
+    # dependencies under their own
+    # licences) and DumbAssets is a
+    # project of DumbWare.io (see the
+    # .lang, disclosed in all 26
+    # languages). It is a simple
+    # tracker for physical assets,
+    # their components and
+    # sub-assets, warranties and
+    # routine maintenance, with
+    # photos, receipts and manuals
+    # attached to each asset. It needs
+    # no external database: asset data
+    # is JSON files plus uploaded
+    # files in the app data folder.
+    image: dumbwareio/dumbassets:1.0.11
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Two folders inside the app data
+    # folder are mounted: data/data
+    # at /app/data (Assets.json,
+    # SubAssets.json, config.json and
+    # the Images, Receipts and
+    # Manuals upload folders) and
+    # data/config at /config (the
+    # generated pin.txt and
+    # session-secret.txt, both mode
+    # 600, kept outside the served
+    # data folder). Empty folders are
+    # safe: the wrapper below creates
+    # everything (verified live).
+    # Privacy: asset records, uploads,
+    # settings, the generated PIN and
+    # the session secret stay in the
+    # app data folder, and deleting
+    # that folder deletes them all (a
+    # new PIN and secret are generated
+    # on the next start). Treat
+    # pin.txt and session-secret.txt
+    # as secrets.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data/data:/app/data
+      - /Volume1/DockerAppData/__APP_ID__/data/config:/config
+    # Web UI only: <NAS>:18607 (3000
+    # inside the container).
+    # Authentication, verified live:
+    # there is no default or example
+    # PIN; the wrapper generates a
+    # random 10-digit PIN on first
+    # start into data/config/pin.txt
+    # (mode 600) in the app data
+    # folder, so read it there to log
+    # in. Wrong PINs are refused and
+    # 5 failed attempts lock the
+    # client IP out for 15 minutes,
+    # including for the correct PIN
+    # (verified live). Unauthenticated
+    # API requests are refused with
+    # 401. The image's built-in
+    # session secret default is
+    # likewise replaced with a random
+    # per-installation secret in
+    # data/config/session-secret.txt
+    # (mode 600). The connection is
+    # unencrypted HTTP, so use it only
+    # on a trusted LAN and never
+    # expose port 18607 to the
+    # internet.
+    ports:
+      - "18607:3000"
+    # No secret is written in this
+    # file: the wrapper below
+    # generates the PIN and session
+    # secret into the app data folder
+    # and passes them to the server at
+    # start. ALLOWED_ORIGINS is "*"
+    # deliberately: upstream origin
+    # validation compares the browser
+    # origin against this list, and a
+    # fixed list cannot contain the
+    # unknown NAS address each
+    # installation is reached at, so
+    # narrowing it breaks access from
+    # the NAS IP or hostname
+    # (verified live: a localhost-only
+    # list returned 403 for a NAS-IP
+    # origin). Access is instead
+    # gated by the generated PIN,
+    # strict same-site cookies and
+    # LAN-only use. Third-party API
+    # disclosure: by default the app
+    # contacts no external service and
+    # sends no analytics or telemetry;
+    # Apprise notifications are off
+    # (empty APPRISE_URL, verified
+    # live) unless the signed-in user
+    # configures an Apprise URL in
+    # Settings, in which case asset
+    # and warranty notification text
+    # is sent to that user-chosen
+    # service only.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - NODE_ENV=production
+      - DEBUG=FALSE
+      - DEMO_MODE=false
+      - ALLOWED_ORIGINS=*
+      - APPRISE_URL=
+    # user: "1000:1000" is an
+    # unprivileged user; DumbAssets
+    # never runs as root. The
+    # entrypoint wrapper only prepares
+    # the app data files described
+    # above and then runs the image's
+    # own server (node server.js, the
+    # image's npm start command)
+    # unmodified, with a small preload
+    # written to /config/preload.js
+    # that (1) drops the one upstream
+    # startup log line that would
+    # print the PIN to the container
+    # log (verified live: the PIN does
+    # not appear in the log) and
+    # (2) tolerates the PWA manifest
+    # files under the root-owned
+    # public/assets folder not being
+    # writable by user 1000, so the
+    # app still starts unprivileged
+    # (only the PWA manifest may be
+    # absent in that case).
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mkdir -p /app/data /config
+        cd /config
+        if [ ! -s pin.txt ]; then
+          pin=""
+          while [ ${#pin} -lt 10 ]; do
+            pin="$pin$(od -An -N16 -tx1 /dev/urandom | tr -cd '0-9')"
+          done
+          printf '%s\n' "$(printf '%s' "$pin" | cut -c1-10)" > pin.txt
+        fi
+        if [ ! -s session-secret.txt ]; then
+          od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > session-secret.txt
+          echo >> session-secret.txt
+        fi
+        chmod 600 pin.txt session-secret.txt
+        cat > preload.js <<'EOF'
+        const fs = require('fs');
+        const origLog = console.log;
+        console.log = (...args) => { if (args[0] === 'PIN:') return; origLog(...args); };
+        const origWrite = fs.writeFileSync;
+        fs.writeFileSync = function (p, ...rest) {
+          try { return origWrite.call(this, p, ...rest); }
+          catch (e) {
+            const s = String(p);
+            if (s.endsWith('asset-manifest.json') || s.endsWith('/manifest.json')) return;
+            throw e;
+          }
+        };
+        EOF
+        DUMBASSETS_PIN=$(head -n 1 pin.txt | tr -d ' \t\r')
+        SESSION_SECRET=$(head -n 1 session-secret.txt | tr -d ' \t\r')
+        HOME=/tmp
+        export DUMBASSETS_PIN SESSION_SECRET HOME
+        cd /app
+        exec node -r /config/preload.js server.js
+    # Healthcheck: the public
+    # pin-length endpoint must answer
+    # on loopback, probed with node
+    # (the image ships node; verified
+    # live: exit 0 against the running
+    # server, exit 1 against a wrong
+    # port). The server answers in
+    # about 2 seconds (verified live).
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/pin-length',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 18607
+    protocol: http
